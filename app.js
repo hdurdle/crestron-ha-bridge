@@ -3,6 +3,7 @@ const mqtt = require("mqtt");
 const { logger } = require("./logger.js");
 const { createMultiviewer } = require("./multiviewer.js");
 const { createTv } = require("./tv.js");
+const { createTransmitter } = require("./transmitter.js");
 const express = require("express");
 const { readFileSync } = require("fs");
 
@@ -40,6 +41,16 @@ const TV_HOST = process.env.TV_HOST;
 const TV_PORT = parseInt(process.env.TV_PORT, 10) || 8899;
 const TV_POLL_INTERVAL_MS = parseInt(process.env.TV_POLL_INTERVAL_MS, 10) || 30000;
 const TV_NAME = process.env.TV_NAME || "TV";
+
+// Optional: a multi-input DM transmitter on an input card, e.g. slot "8.1" for
+// the endpoint on input 8. Needs MQTT for HA.
+const TX_SLOT = process.env.TX_SLOT;
+const TX_NAME = process.env.TX_NAME || "Transmitter";
+const TX_POLL_INTERVAL_MS = parseInt(process.env.TX_POLL_INTERVAL_MS, 10) || 5000;
+if (TX_SLOT && !/^[1-8]\.\d+$/.test(TX_SLOT)) {
+  logger.error('FATAL: TX_SLOT must look like "8.1" (input card 1-8, endpoint). Exiting.');
+  process.exit(1);
+}
 
 // Optional: an input with nothing connected, routed in place of a break.
 // On this firmware SETAVROUTE 0 clears audio but leaves video routed, so "Off"
@@ -136,6 +147,7 @@ function connectSSH() {
       .on("ready", async () => {
         logger.info("SSH connected");
         isConnected = true;
+        if (transmitter) transmitter.attach(ssh);
 
         // Run polling once when connected (e.g., on reconnect)
         try {
@@ -582,7 +594,33 @@ const tv = TV_HOST
     })
   : null;
 
+function createTransmitterOrExit() {
+  try {
+    return createTransmitter({
+      slot: TX_SLOT,
+      name: TX_NAME,
+      sourceNames: parseNames("TX_SOURCE_NAMES"),
+      pollMs: TX_POLL_INTERVAL_MS,
+      publish: mqttPublish,
+      topic,
+      discoveryPrefix: HA_DISCOVERY_PREFIX,
+      proxyAvailabilityTopic: availabilityTopic,
+      device: haDevice,
+    });
+  } catch (err) {
+    logger.error(`FATAL: ${err.message}. Exiting.`);
+    process.exit(1);
+  }
+}
+
+const transmitter = TX_SLOT ? createTransmitterOrExit() : null;
+
 async function handleMqttCommand(topicName, payload) {
+  const txMatch = topicName.match(/\/transmitter\/(\w+)\/set$/);
+  if (txMatch && transmitter) {
+    return transmitter.handleCommand(txMatch[1], payload);
+  }
+
   const mvMatch = topicName.match(/\/multiviewer\/(\w+)\/set$/);
   if (mvMatch && multiviewer) {
     return multiviewer.handleCommand(mvMatch[1], payload);
@@ -643,6 +681,10 @@ function startMqtt() {
       if (tv) {
         tv.onMqttConnect();
         subscriptions.push(tv.commandTopic, tv.stateTopic);
+      }
+      if (transmitter) {
+        transmitter.onMqttConnect();
+        subscriptions.push(transmitter.commandTopic);
       }
       mqttClient.subscribe(subscriptions, { qos: 1 }, (err) => {
         if (err) logger.error(err, "MQTT subscribe failed");
@@ -763,7 +805,36 @@ app.get("/status", (req, res) => {
   if (multiviewer) mvState = multiviewer.isConnected() ? "connected" : "disconnected";
   let tvState = "disabled";
   if (tv) tvState = tv.isConnected() ? "connected" : "disconnected";
-  res.json({ connected: isConnected, mqtt: mqttState, multiviewer: mvState, tv: tvState });
+  let txState = "disabled";
+  if (transmitter) txState = transmitter.isConnected() ? "connected" : "disconnected";
+  res.json({
+    connected: isConnected,
+    mqtt: mqttState,
+    multiviewer: mvState,
+    tv: tvState,
+    transmitter: txState,
+  });
+});
+
+// transmitter input selection and which input is live
+app.get("/transmitter", (req, res) => {
+  logger.info("/transmitter");
+  if (!transmitter) return res.status(404).json({ error: "Transmitter not configured" });
+  res.json(transmitter.getState());
+});
+
+// select the transmitter input by label (one of the options in GET /transmitter)
+app.post("/transmitter/source", async (req, res) => {
+  const value = req.body && req.body.value;
+  logger.info(`/transmitter/source ${value || ""}`);
+  if (!transmitter) return res.status(404).json({ error: "Transmitter not configured" });
+
+  try {
+    await transmitter.setSource(String(value));
+    res.json(transmitter.getState());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // current multiviewer state (layout, windows, audio)
@@ -848,6 +919,7 @@ app.listen(PORT, async () => {
   startMqtt();
   if (multiviewer) multiviewer.start();
   if (tv) tv.start();
+  if (transmitter) transmitter.start();
 
   try {
     await connectSSH();

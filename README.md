@@ -72,13 +72,28 @@ Each command is the remote's NEC key code framed as `A0 F0 55 FF <key> <key ^ 0x
 
 Every `TV_POLL_INTERVAL_MS` the proxy sends key `00`, which the TV ACKs without doing anything. The TV entities are available only while that ACK keeps arriving, so a TV without power or a loose serial cable shows as unavailable. A command that isn't ACKed within 500ms is logged as failed, and HA is set back to the assumed state. Changing `TV_NAME` changes the entity IDs, which creates new entities. `GET /tv` returns the assumed state.
 
+## Transmitter input
+
+If `TX_SLOT` is set, the proxy also selects the HDMI input on a multi-input DM transmitter connected to one of the matrix's DM input cards (tested with a DM-TX-4KZ-202-C on firmware 1.3991.00094). `TX_SLOT=8.1` means the endpoint on input card 8. The entities join the "Crestron DM-MD8x8" device. Entity IDs below assume `TX_SLOT=8.1`:
+
+| Entity | Shows | Console command |
+|---|---|---|
+| `select.crestron_tx8_1_source` | The selection: Auto, or one of the two HDMI inputs (labels from `TX_SOURCE_NAMES`) | `JOINSETANALOG 8.1 2=<n>` (0 auto, 1 HDMI 1, 2 HDMI 2) |
+| `sensor.crestron_tx8_1_active` | The input the transmitter is sending now, which is how you see what Auto picked | Read with `JOINGETOUTANALOG <xact> 8.1 2 42` |
+
+The transmitter has no input command of its own, and the matrix has no documented one. `JOINSETANALOG` writes the endpoint's control join directly; `HELP ALL` doesn't list it. The join numbers (2 for the selection, 42 for the active input) were found by probing that model, so check them before using another one.
+
+The proxy reads both joins every `TX_POLL_INTERVAL_MS`, so a press of the transmitter's own button or an automatic switch shows up in HA within that time. Join reads reply after an SSH exec channel has closed, so the proxy keeps one interactive console shell open on its SSH connection for them. The entities go unavailable after three unanswered reads in a row. `GET /transmitter` returns the current state.
+
 ## API
 
 Default listen port: `8022` (`PORT` env).
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| `GET`  | `/status` | — | `{ connected: bool, mqtt: "connected" \| "disconnected" \| "disabled", multiviewer: same, tv: same }` |
+| `GET`  | `/status` | — | `{ connected: bool, mqtt: "connected" \| "disconnected" \| "disabled", multiviewer: same, tv: same, transmitter: same }` |
+| `GET`  | `/transmitter` | — | Transmitter state: `{ slot, answering, options, source, active }` |
+| `POST` | `/transmitter/source` | `{ value: string }` | Selects the transmitter input by option label. 500 on an unknown label or no console. |
 | `GET`  | `/multiviewer` | — | Multiviewer state: layout, style, windows, PiP, audio |
 | `GET`  | `/tv` | — | TV assumed state: `{ connected, answering, power, input }` |
 | `POST` | `/tv/:key` | `{ value: string }` | TV command: `power` (`ON`/`OFF`), `input` (option label), or `vol_up` / `vol_down` / `mute` (no value). 500 if the TV doesn't ACK. |
@@ -148,6 +163,10 @@ Optional:
 | `TV_PORT` | `8899` | Bridge TCP port |
 | `TV_POLL_INTERVAL_MS` | `30000` | Heartbeat cadence (key `00`), which drives the TV entities' availability |
 | `TV_NAME` | `TV` | HA device name; also sets the entity IDs (`Bath TV` gives `switch.bath_tv_power`) |
+| `TX_SLOT` | unset (transmitter off) | Input card and endpoint of a multi-input DM transmitter, e.g. `8.1` |
+| `TX_NAME` | `Transmitter` | Prefix for the two entity names, e.g. `Input 8` gives "Input 8 source" |
+| `TX_SOURCE_NAMES` | `Auto`, `HDMI 1`, `HDMI 2` | JSON map of selection -> label, e.g. `{"1":"Console A","2":"Console B"}`. Labels must be unique |
+| `TX_POLL_INTERVAL_MS` | `5000` | How often the selection and active input are read |
 
 ### Provisioning the SSH key
 
