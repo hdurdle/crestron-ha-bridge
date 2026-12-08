@@ -68,3 +68,6 @@ public/img/Thumbs.db
 id_rsa
 id_rsa.pub
 *.pem
+
+# Captured runtime logs
+log.json

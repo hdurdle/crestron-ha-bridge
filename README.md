@@ -16,7 +16,7 @@ Runs as a Docker container (`crestron-ha-bridge`) built with Docker Compose.
 3. Publishes changed outputs to MQTT, and only when something actually changed.
 4. Runs route changes (`SETAVROUTE`) from MQTT or REST, updates the map straight away, then re-polls 1.5s later to confirm.
 5. Exposes JSON endpoints to read the route map, change routes, send arbitrary console commands, and check status.
-6. Reconnects automatically (up to `MAX_RETRIES` times) if the SSH session drops. MQTT reconnects on its own every 5s.
+6. Reconnects automatically if the SSH session drops or stops answering, and keeps trying until the Crestron is back (see [Watchdog](#watchdog)). MQTT reconnects on its own every 5s.
 
 Audio and video are always routed together with `SETAVROUTE`. If a poll finds an output whose audio and video come from different inputs, the proxy re-applies the full AV route from the video input. It tries once per split state and logs an error if the split persists.
 
@@ -91,7 +91,10 @@ Default listen port: `8022` (`PORT` env).
 
 | Method | Path | Body | Returns |
 |---|---|---|---|
-| `GET`  | `/status` | — | `{ connected: bool, mqtt: "connected" \| "disconnected" \| "disabled", multiviewer: same, tv: same, transmitter: same }` |
+| `GET`  | `/status` | — | `{ connected: bool, mqtt: "connected" \| "disconnected" \| "disabled", multiviewer: same, tv: same, transmitter: same }`. Always 200 while the process is serving. |
+| `GET`  | `/health` | — | 200 when the Crestron is answering commands and MQTT isn't disconnected, otherwise 503. Body: `{ healthy, uptimeSeconds, crestron: { connected, reconnecting, routesKnown, lastCommandOk, consecutiveFailures, downSince }, mqtt, multiviewer, tv, transmitter, watchdog: { resets, lastReset: { time, reason }, ... } }` |
+| `GET`  | `/logs` | — | Recent log entries, oldest first: `{ buffered, capacity, count, entries }`. Query: `level` (minimum, e.g. `warn`), `since` (epoch ms or ISO date), `q` (text to match), `limit` (default 200), `format=text` for plain lines. |
+| `POST` | `/reconnect` | `{ target?: "crestron" \| "multiviewer" \| "tv" \| "all" }` | Drops and re-opens the connection (default `crestron`) without restarting the process. 202 with `{ reconnecting: [...] }`. |
 | `GET`  | `/transmitter` | — | Transmitter state: `{ slot, answering, options, source, active }` |
 | `POST` | `/transmitter/source` | `{ value: string }` | Selects the transmitter input by option label. 500 on an unknown label or no console. |
 | `GET`  | `/multiviewer` | — | Multiviewer state: layout, style, windows, PiP, audio |
@@ -103,7 +106,7 @@ Default listen port: `8022` (`PORT` env).
 | `POST` | `/setavroute` | `{ inputId: number, outputId: number }` | Sends `SETAVROUTE` to the Crestron and updates the local map. |
 | `POST` | `/command` | `{ command: string }` | Runs an arbitrary command over the SSH session. Returns `{ stdout, stderr, code, signal }`. |
 | `GET`  | `/last-output` | — | The most recent poll output: `{ stdout, stderr, timestamp }`. |
-| `POST` | `/shutdown` | — | Closes SSH and exits the process. |
+| `POST` | `/shutdown` | — | Closes SSH and exits the process. Under the compose restart policy the container comes straight back, so this is a remote restart. |
 
 ### ID conventions (DM-MD8x8)
 
@@ -139,13 +142,15 @@ All configuration is via environment variables. The variables in the first table
 | `SSH_PRIVATE_KEY_PATH` | `id_rsa` | Path inside the container to the SSH private key |
 | `POLL_COMMAND` | `DUMPDMROUTEINFO` | Console command run on poll |
 | `POLL_INTERVAL_MS` | `5000` | Poll cadence in milliseconds |
-| `MAX_RETRIES` | `5` | SSH reconnect attempt cap |
 
 Optional:
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `COMMAND_TIMEOUT_MS` | `10000` | Per-command SSH timeout |
+| `WATCHDOG_MAX_FAILURES` | `2` | Failed SSH commands in a row before the connection is reset |
+| `WATCHDOG_EXIT_MS` | unset (off) | Exit the process, for Docker to restart it, once the Crestron has been unreachable this long. e.g. `900000` |
+| `LOG_BUFFER_LINES` | `2000` | Log lines kept in memory for `GET /logs` |
 | `MQTT_URL` | unset (MQTT off) | e.g. `mqtt://broker:1883` |
 | `MQTT_USERNAME` / `MQTT_PASSWORD` | unset | Broker credentials. In production, keep them in `.env` on the docker host |
 | `MQTT_BASE_TOPIC` | `crestron` | Topic prefix |
@@ -196,7 +201,7 @@ docker compose -f crestron-ha-bridge-compose.yaml ps         # expect "healthy"
 docker compose -f crestron-ha-bridge-compose.yaml logs -f
 ```
 
-The container has a healthcheck that polls its own `/status` every 30 seconds.
+The container has a healthcheck that polls its own `/status` every 30 seconds. It only shows that the process is serving; use `/health` to check that the Crestron is answering.
 
 ### Local dev
 
@@ -208,7 +213,27 @@ npm run dev   # nodemon
 npm start
 ```
 
+## Watchdog
+
+The Crestron can stop answering while its SSH connection stays open, so the proxy judges the session by its commands:
+
+- After `WATCHDOG_MAX_FAILURES` failed commands in a row (2 timeouts, about 20s), or when no command has completed for `3 x POLL_INTERVAL_MS + 2 x COMMAND_TIMEOUT_MS`, it drops the SSH connection and reconnects.
+- Reconnects never give up. The wait doubles from 2s to 30s and goes back to 2s once a command succeeds.
+- HA sees `crestron/availability` go `offline` as soon as the connection is reset, and `online` again after the first good poll.
+- With `WATCHDOG_EXIT_MS` set, the process exits once the Crestron has been unreachable that long, and Docker restarts it. It's off by default: a restart also interrupts the multiviewer and TV and clears the `/logs` buffer.
+
+`GET /health` shows what the watchdog has done; `POST /reconnect` and `POST /shutdown` do the same things by hand.
+
 ## Logs
+
+`GET /logs` serves the last `LOG_BUFFER_LINES` log lines from memory, so they can be read without access to the docker host:
+
+```bash
+curl 'http://crestron-ha-bridge:8022/logs?format=text&level=warn'
+```
+
+The buffer is lost when the process restarts; `docker compose logs` keeps the full history. Requests to `/status`, `/health` and `/logs` are logged at `debug`, so they stay out of it.
+
 
 Structured JSON logs via [pino](https://getpino.io). Log level is `info` in production (`NODE_ENV=production`) and `debug` otherwise. Pipe through `pino-pretty` locally for readability:
 

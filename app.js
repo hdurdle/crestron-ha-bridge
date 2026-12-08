@@ -1,6 +1,6 @@
 const { Client } = require("ssh2");
 const mqtt = require("mqtt");
-const { logger } = require("./logger.js");
+const { logger, recentLogs, logBufferInfo } = require("./logger.js");
 const { createMultiviewer } = require("./multiviewer.js");
 const { createTv } = require("./tv.js");
 const { createTransmitter } = require("./transmitter.js");
@@ -12,7 +12,6 @@ const app = express();
 // Config defaults
 
 const PORT = process.env.PORT || 8022;
-const MAX_RETRIES = parseInt(process.env.MAX_RETRIES, 10) || 5;
 const POLL_COMMAND = process.env.POLL_COMMAND;
 const POLL_INTERVAL_MS = parseInt(process.env.POLL_INTERVAL_MS, 10);
 const SSH_HOST = process.env.SSH_HOST;
@@ -21,6 +20,23 @@ const SSH_USERNAME = process.env.SSH_USERNAME;
 const SSH_PRIVATE_KEY_PATH = process.env.SSH_PRIVATE_KEY_PATH;
 const COMMAND_TIMEOUT_MS = parseInt(process.env.COMMAND_TIMEOUT_MS, 10) || 10000;
 const CONFIRM_POLL_DELAY_MS = 1500;
+
+// SSH reconnects never give up; the wait doubles from MIN to MAX.
+const RECONNECT_MIN_MS = 2000;
+const RECONNECT_MAX_MS = 30000;
+
+// Watchdog. The Crestron can stop answering while the TCP connection stays
+// open (seen 2026-12-08: 4.5 minutes of command timeouts before the socket
+// reset), so a hung session is detected from the commands themselves.
+const WATCHDOG_INTERVAL_MS = 5000;
+// Consecutive failed commands before the SSH connection is torn down.
+const WATCHDOG_MAX_FAILURES = parseInt(process.env.WATCHDOG_MAX_FAILURES, 10) || 2;
+// Backstop for polls that stop running at all: no completed command for this
+// long on a connected session also forces a reconnect.
+const WATCHDOG_STALE_MS = 3 * POLL_INTERVAL_MS + 2 * COMMAND_TIMEOUT_MS;
+// Last resort, off by default: exit after the Crestron has been unreachable
+// this long, so Docker's restart policy starts a fresh process.
+const WATCHDOG_EXIT_MS = parseInt(process.env.WATCHDOG_EXIT_MS, 10) || 0;
 
 // Optional: MQTT push to Home Assistant. Disabled when MQTT_URL is unset.
 const MQTT_URL = process.env.MQTT_URL;
@@ -64,7 +80,6 @@ if (OFF_INPUT !== null && (OFF_INPUT < 1 || OFF_INPUT > 8)) {
 
 const vars = {
   PORT,
-  MAX_RETRIES,
   POLL_COMMAND,
   POLL_INTERVAL_MS,
   SSH_HOST,
@@ -138,16 +153,40 @@ let latestOutput = {
 let ssh = null;
 let isConnected = false;
 let reconnecting = false;
+let connecting = null; // the connection attempt in flight, shared by all callers
+let reconnectAttempts = 0; // since a command last succeeded; sets the backoff
+let shuttingDown = false;
+
+const watchdog = {
+  connectedAt: null,
+  lastCommandOkAt: null,
+  commandFailures: 0, // consecutive
+  downSince: Date.now(), // when the Crestron link stopped being healthy; null while healthy
+  resets: 0,
+  lastReset: null, // { time, reason }
+};
 
 function connectSSH() {
-  return new Promise((resolve, reject) => {
-    ssh = new Client();
+  if (connecting) return connecting;
 
-    ssh
+  connecting = new Promise((resolve, reject) => {
+    const client = new Client();
+    ssh = client;
+    // A replaced client can still emit events; they must not touch the state
+    // of the one that replaced it.
+    const current = () => ssh === client;
+    // Until it's ready, a failure is reported once, by whoever asked to connect
+    let wasReady = false;
+
+    client
       .on("ready", async () => {
+        if (!current()) return client.destroy();
         logger.info("SSH connected");
+        wasReady = true;
         isConnected = true;
-        if (transmitter) transmitter.attach(ssh);
+        watchdog.connectedAt = Date.now();
+        watchdog.commandFailures = 0;
+        if (transmitter) transmitter.attach(client);
 
         // Run polling once when connected (e.g., on reconnect)
         try {
@@ -161,53 +200,110 @@ function connectSSH() {
         resolve();
       })
       .on("error", (err) => {
-        logger.error(err, "SSH connection error:");
-        isConnected = false;
         reject(err);
+        if (!current()) return;
+        if (wasReady) logger.error(`SSH connection error: ${err.message}`);
+        isConnected = false;
       })
       .on("end", () => {
-        logger.warn("SSH connection ended");
+        if (!current()) return;
+        if (wasReady) logger.warn("SSH connection ended");
         isConnected = false;
       })
       .on("close", () => {
-        logger.warn("SSH connection closed");
+        reject(new Error("SSH connection closed")); // no-op once connected
+        if (!current()) return;
+        if (wasReady) logger.warn("SSH connection closed");
         isConnected = false;
+        markDown();
         publishAvailability();
         attemptReconnect();
       });
 
-    ssh.connect(sshConfig);
+    client.connect(sshConfig);
+  }).finally(() => {
+    connecting = null;
   });
+
+  return connecting;
 }
 
+// Keeps trying until the connection is back: the Crestron takes minutes to
+// reboot, and nothing else would reconnect once this loop gave up. The backoff
+// only resets once a command succeeds, so a console that accepts connections
+// but doesn't answer isn't hammered either.
 async function attemptReconnect() {
-  if (reconnecting) return;
+  if (reconnecting || shuttingDown) return;
   reconnecting = true;
 
   const delay = (ms) => new Promise((res) => setTimeout(res, ms));
-  let retries = 0;
 
   try {
-    while (!isConnected && retries < MAX_RETRIES) {
+    while (!isConnected && !shuttingDown) {
+      const attempt = ++reconnectAttempts;
+      const wait = Math.min(RECONNECT_MIN_MS * 2 ** Math.min(attempt - 1, 10), RECONNECT_MAX_MS);
+      // Keep a long outage from flooding the log buffer
+      const verbose = attempt <= 5 || attempt % 10 === 0;
+      if (verbose) logger.info(`Reconnecting in ${wait / 1000}s... (${attempt})`);
+      await delay(wait);
+      if (isConnected || shuttingDown) break;
       try {
-        logger.info(`Reconnecting... (${retries + 1})`);
-        await delay(2000);
         await connectSSH();
         logger.info("Reconnected to SSH");
-        return;
       } catch (err) {
-        retries++;
-        logger.error(`Reconnect attempt ${retries} failed`);
+        if (verbose) logger.error(`Reconnect attempt ${attempt} failed: ${err.message}`);
       }
     }
-
-    if (!isConnected) {
-      logger.error("Failed to reconnect after multiple attempts.");
-    }
   } finally {
-    // Clear the flag whether we succeeded or exhausted retries, so a future
-    // `close` event after recovery can start a fresh reconnect loop.
     reconnecting = false;
+  }
+}
+
+function markDown() {
+  if (watchdog.downSince === null) watchdog.downSince = Date.now();
+}
+
+// Tear the SSH connection down and start reconnecting. Destroying the socket
+// fails every pending command and closes the transmitter's shell.
+function resetSsh(reason) {
+  logger.warn(`Resetting SSH connection: ${reason}`);
+  watchdog.resets++;
+  watchdog.lastReset = { time: new Date().toISOString(), reason };
+  watchdog.commandFailures = 0;
+
+  const client = ssh;
+  isConnected = false;
+  markDown();
+  publishAvailability();
+  if (client) client.destroy();
+  attemptReconnect();
+}
+
+const crestronHealthy = () =>
+  isConnected &&
+  watchdog.lastCommandOkAt !== null &&
+  Date.now() - watchdog.lastCommandOkAt <= WATCHDOG_STALE_MS;
+
+function watchdogTick() {
+  if (shuttingDown) return;
+  const now = Date.now();
+
+  if (isConnected) {
+    const quietMs = now - Math.max(watchdog.lastCommandOkAt || 0, watchdog.connectedAt);
+    if (quietMs > WATCHDOG_STALE_MS) {
+      resetSsh(`no command has completed for ${Math.round(quietMs / 1000)}s`);
+    }
+  } else if (!reconnecting && !connecting) {
+    attemptReconnect();
+  }
+
+  if (!crestronHealthy()) markDown();
+
+  if (WATCHDOG_EXIT_MS && watchdog.downSince && now - watchdog.downSince > WATCHDOG_EXIT_MS) {
+    logger.fatal(
+      `Crestron unreachable for ${Math.round((now - watchdog.downSince) / 1000)}s; exiting for a restart`,
+    );
+    shutdown(1);
   }
 }
 
@@ -218,22 +314,45 @@ let sshQueue = Promise.resolve();
 function execCommand(command) {
   const run = sshQueue.then(() => runSshCommand(command));
   sshQueue = run.catch(() => {});
+  run.then(
+    () => {
+      watchdog.lastCommandOkAt = Date.now();
+      watchdog.commandFailures = 0;
+      watchdog.downSince = null;
+      reconnectAttempts = 0;
+    },
+    (err) => {
+      if (err.notConnected || !isConnected) return;
+      watchdog.commandFailures++;
+      if (watchdog.commandFailures >= WATCHDOG_MAX_FAILURES) {
+        resetSsh(`${watchdog.commandFailures} commands failed in a row (${err.message})`);
+      }
+    },
+  );
   return run;
 }
 
 function runSshCommand(command) {
   return new Promise((resolve, reject) => {
     if (!isConnected) {
-      return reject(new Error("SSH not connected"));
+      const err = new Error("SSH not connected");
+      err.notConnected = true;
+      return reject(err);
     }
 
     let stream = null;
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       if (stream) stream.close();
       reject(new Error(`Command timed out after ${COMMAND_TIMEOUT_MS}ms`));
     }, COMMAND_TIMEOUT_MS);
 
-    ssh.exec(command, (err, execStream) => {
+    const onExec = (err, execStream) => {
+      if (timedOut) {
+        if (execStream) execStream.close();
+        return;
+      }
       if (err) {
         clearTimeout(timer);
         return reject(err);
@@ -254,7 +373,14 @@ function runSshCommand(command) {
         .stderr.on("data", (data) => {
           stderr += data.toString();
         });
-    });
+    };
+
+    try {
+      ssh.exec(command, onExec);
+    } catch (err) {
+      clearTimeout(timer);
+      reject(err);
+    }
   });
 }
 
@@ -274,10 +400,7 @@ let pollInFlight = false;
 
 function startPollingCommand() {
   const runPollCommand = async () => {
-    if (!isConnected) {
-      logger.warn("Polling skipped: SSH not connected");
-      return;
-    }
+    if (!isConnected) return; // the connection handlers and watchdog log this
     if (pollInFlight) return; // previous poll still queued or running
 
     pollInFlight = true;
@@ -290,10 +413,7 @@ function startPollingCommand() {
     }
   };
 
-  // Run immediately once on startup
-  runPollCommand();
-
-  // Continue polling on interval
+  // Each SSH connect runs its own first poll; this covers the rest
   setInterval(runPollCommand, POLL_INTERVAL_MS);
 }
 
@@ -669,7 +789,7 @@ function startMqtt() {
 
   mqttClient
     .on("connect", () => {
-      logger.info(`MQTT connected to ${MQTT_URL}`);
+      logger.info(`MQTT connected to ${MQTT_URL.replace(/\/\/[^@/]*@/, "//")}`);
       publishDiscovery();
       avRouteMap.forEach((_, index) => publishOutputState(index));
       publishAvailability();
@@ -796,24 +916,103 @@ app.get("/last-output", (req, res) => {
   res.json(latestOutput);
 });
 
-// is the ssh server connected?
-app.get("/status", (req, res) => {
-  logger.info("/status");
+function componentStates() {
+  const state = (device) => {
+    if (!device) return "disabled";
+    return device.isConnected() ? "connected" : "disconnected";
+  };
   let mqttState = "disabled";
   if (mqttClient) mqttState = mqttClient.connected ? "connected" : "disconnected";
-  let mvState = "disabled";
-  if (multiviewer) mvState = multiviewer.isConnected() ? "connected" : "disconnected";
-  let tvState = "disabled";
-  if (tv) tvState = tv.isConnected() ? "connected" : "disconnected";
-  let txState = "disabled";
-  if (transmitter) txState = transmitter.isConnected() ? "connected" : "disconnected";
-  res.json({
-    connected: isConnected,
+  return {
     mqtt: mqttState,
-    multiviewer: mvState,
-    tv: tvState,
-    transmitter: txState,
+    multiviewer: state(multiviewer),
+    tv: state(tv),
+    transmitter: state(transmitter),
+  };
+}
+
+// is the ssh server connected? Always 200: this is the container healthcheck,
+// which only asks whether the process is serving.
+app.get("/status", (req, res) => {
+  logger.debug("/status");
+  res.json({ connected: isConnected, ...componentStates() });
+});
+
+// Is the proxy doing its job? 503 when the Crestron isn't answering commands
+// or the MQTT broker is unreachable. The other devices are reported but don't
+// count: a TV switched off at the wall isn't a proxy fault.
+app.get("/health", (req, res) => {
+  logger.debug("/health");
+  const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
+  const components = componentStates();
+  const healthy = crestronHealthy() && components.mqtt !== "disconnected";
+
+  res.status(healthy ? 200 : 503).json({
+    healthy,
+    uptimeSeconds: Math.round(process.uptime()),
+    crestron: {
+      connected: isConnected,
+      reconnecting: reconnecting || Boolean(connecting),
+      routesKnown,
+      lastCommandOk: iso(watchdog.lastCommandOkAt),
+      consecutiveFailures: watchdog.commandFailures,
+      downSince: iso(watchdog.downSince),
+    },
+    ...components,
+    watchdog: {
+      resets: watchdog.resets,
+      lastReset: watchdog.lastReset,
+      maxFailures: WATCHDOG_MAX_FAILURES,
+      staleAfterMs: WATCHDOG_STALE_MS,
+      exitAfterMs: WATCHDOG_EXIT_MS || null,
+    },
   });
+});
+
+// Recent log entries from the in-memory buffer, oldest first.
+//   ?level=warn  ?since=<epoch ms or ISO date>  ?q=<text>  ?limit=200
+//   ?format=text for one readable line per entry
+app.get("/logs", (req, res) => {
+  logger.debug("/logs");
+  const { level, since, q, format } = req.query;
+  const entries = recentLogs({ level, since, q, limit: req.query.limit || 200 });
+
+  if (format === "text") {
+    const lines = entries.map(({ level: lvl, time, pid, hostname, msg, ...rest }) => {
+      const extra = Object.keys(rest).length ? ` ${JSON.stringify(rest)}` : "";
+      const name = (logger.levels.labels[lvl] || String(lvl)).toUpperCase();
+      return `${new Date(time).toISOString()} ${name} ${msg || ""}${extra}`;
+    });
+    return res.type("text/plain").send(lines.join("\n") + "\n");
+  }
+
+  res.json({ ...logBufferInfo(), count: entries.length, entries });
+});
+
+// Force a reconnect without restarting the process. Body: { target } is
+// "crestron" (default), "multiviewer", "tv" or "all".
+app.post("/reconnect", (req, res) => {
+  const target = (req.body && req.body.target) || "crestron";
+  logger.info(`/reconnect ${target}`);
+
+  const targets = {
+    crestron: () => resetSsh("requested through /reconnect"),
+    multiviewer: multiviewer && multiviewer.reconnect,
+    tv: tv && tv.reconnect,
+  };
+  const names = target === "all" ? Object.keys(targets) : [target];
+  if (!names.every((name) => name in targets)) {
+    return res
+      .status(400)
+      .json({ error: 'target must be "crestron", "multiviewer", "tv" or "all"' });
+  }
+
+  const reconnected = names.filter((name) => targets[name]);
+  if (reconnected.length === 0) {
+    return res.status(404).json({ error: `${target} not configured` });
+  }
+  reconnected.forEach((name) => targets[name]());
+  res.status(202).json({ reconnecting: reconnected });
 });
 
 // transmitter input selection and which input is live
@@ -881,30 +1080,29 @@ app.post("/command", async (req, res) => {
   }
 });
 
-// disconnect and shutdown
-app.post("/shutdown", async (req, res) => {
-  try {
-    if (mqttClient) {
-      mqttClient.publish(availabilityTopic, "offline", { qos: 1, retain: true });
-      mqttClient.end();
-    }
-
-    if (isConnected && ssh) {
-      ssh.end();
-      isConnected = false;
-      logger.info("SSH connection closed");
-    }
-
-    res.json({ message: "Server is shutting down" });
-
-    // Give time to send response before shutting down
-    setTimeout(() => {
-      logger.info("Exiting process...");
-      process.exit(0);
-    }, 1000);
-  } catch (err) {
-    res.status(500).json({ error: "Failed to shutdown: " + err.message });
+// Go offline on MQTT, close SSH and exit. Under the compose restart policy
+// (`unless-stopped`) any exit, whatever the code, restarts the container.
+function shutdown(code) {
+  shuttingDown = true;
+  if (mqttClient) {
+    mqttClient.publish(availabilityTopic, "offline", { qos: 1, retain: true });
+    mqttClient.end();
   }
+  if (ssh) ssh.end();
+  isConnected = false;
+
+  // Give time to send the HTTP response and the MQTT message
+  setTimeout(() => {
+    logger.info("Exiting process...");
+    process.exit(code);
+  }, 1000);
+}
+
+// disconnect and shutdown
+app.post("/shutdown", (req, res) => {
+  logger.info("/shutdown");
+  res.json({ message: "Server is shutting down" });
+  shutdown(0);
 });
 
 //
@@ -921,10 +1119,14 @@ app.listen(PORT, async () => {
   if (tv) tv.start();
   if (transmitter) transmitter.start();
 
+  // Both run whether or not the first connection succeeds: a failed connect
+  // goes to the reconnect loop, and polling starts once it gets through.
+  startPollingCommand();
+  setInterval(watchdogTick, WATCHDOG_INTERVAL_MS);
+
   try {
     await connectSSH();
-    startPollingCommand(); // Start command polling
   } catch (err) {
-    logger.error(err, "Initial SSH connection failed:");
+    logger.error(`Initial SSH connection failed: ${err.message}`);
   }
 });

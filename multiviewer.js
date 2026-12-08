@@ -373,6 +373,8 @@ function createMultiviewer({
     handleCommand,
     commandTopic: topic("multiviewer", "+", "set"),
     isConnected: () => connected,
+    // Drop the bridge connection; the close handler reconnects.
+    reconnect: () => socket && socket.destroy(),
     getState: () => ({ connected, ...state, windowHdmi }),
   };
 }

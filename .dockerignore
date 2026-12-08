@@ -25,3 +25,7 @@ id_rsa.pub
 .idea
 .DS_Store
 Thumbs.db
+
+# Captured runtime logs
+log.json
+*.log

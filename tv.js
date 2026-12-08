@@ -250,6 +250,8 @@ function createTv({
     commandTopic: topic("tv", "+", "set"),
     stateTopic: topic("tv", "+", "state"),
     isConnected: () => connected,
+    // Drop the bridge connection; the close handler reconnects.
+    reconnect: () => socket && socket.destroy(),
     getState: () => ({ connected, answering: acked, ...state }),
   };
 }
