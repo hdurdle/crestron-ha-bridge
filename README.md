@@ -149,6 +149,7 @@ Optional:
 |---|---|---|
 | `COMMAND_TIMEOUT_MS` | `10000` | Per-command SSH timeout |
 | `WATCHDOG_MAX_FAILURES` | `2` | Failed SSH commands in a row before the connection is reset |
+| `RESTORE_ROUTES` | `true` | Re-apply the last known routes when the Crestron reconnects with every route cleared (a reboot). `false` to disable |
 | `WATCHDOG_EXIT_MS` | unset (off) | Exit the process, for Docker to restart it, once the Crestron has been unreachable this long. e.g. `900000` |
 | `LOG_BUFFER_LINES` | `2000` | Log lines kept in memory for `GET /logs` |
 | `MQTT_URL` | unset (MQTT off) | e.g. `mqtt://broker:1883` |
@@ -220,6 +221,7 @@ The Crestron can stop answering while its SSH connection stays open, so the prox
 - After `WATCHDOG_MAX_FAILURES` failed commands in a row (2 timeouts, about 20s), or when no command has completed for `3 x POLL_INTERVAL_MS + 2 x COMMAND_TIMEOUT_MS`, it drops the SSH connection and reconnects.
 - Reconnects never give up. The wait doubles from 2s to 30s and goes back to 2s once a command succeeds.
 - HA sees `crestron/availability` go `offline` as soon as the connection is reset, and `online` again after the first good poll.
+- If the Crestron comes back with every route cleared, which is what a reboot does, the proxy re-applies the routes it knew when the connection dropped (up to 3 attempts). A reconnect that finds any route still in place changes nothing. HA briefly shows the outputs as off in between. The known routes are held in memory, so they don't survive a restart of the proxy itself. `RESTORE_ROUTES=false` turns this off.
 - With `WATCHDOG_EXIT_MS` set, the process exits once the Crestron has been unreachable that long, and Docker restarts it. It's off by default: a restart also interrupts the multiviewer and TV and clears the `/logs` buffer.
 
 `GET /health` shows what the watchdog has done; `POST /reconnect` and `POST /shutdown` do the same things by hand.

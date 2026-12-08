@@ -78,6 +78,12 @@ if (OFF_INPUT !== null && (OFF_INPUT < 1 || OFF_INPUT > 8)) {
   process.exit(1);
 }
 
+// After a reboot the Crestron comes back with every route cleared (seen
+// 2026-12-08). Unless RESTORE_ROUTES=false, the proxy re-applies the routes it
+// knew when the connection was lost.
+const RESTORE_ROUTES = process.env.RESTORE_ROUTES !== "false";
+const RESTORE_MAX_ATTEMPTS = 3;
+
 const vars = {
   PORT,
   POLL_COMMAND,
@@ -216,6 +222,7 @@ function connectSSH() {
         if (wasReady) logger.warn("SSH connection closed");
         isConnected = false;
         markDown();
+        armRouteRestore();
         publishAvailability();
         attemptReconnect();
       });
@@ -274,6 +281,7 @@ function resetSsh(reason) {
   const client = ssh;
   isConnected = false;
   markDown();
+  armRouteRestore();
   publishAvailability();
   if (client) client.destroy();
   attemptReconnect();
@@ -493,6 +501,50 @@ function updateAvRouteMapFromText(text) {
 
   applyRouteMap(nextMap);
   enforceFullAvRoutes(nextMap, audioMap);
+  restoreRoutesIfCleared(nextMap);
+}
+
+// Route restore after a Crestron reboot. Armed with the known map when the SSH
+// connection is lost, and settled by the polls after the reconnect: a map with
+// any route in it means the routes survived (an ordinary dropout), a map with
+// none means the matrix restarted. Only an all-clear map triggers it, so a
+// change made on the front panel during a dropout is never overwritten.
+let restore = null; // { map, attempts, running }
+
+function armRouteRestore() {
+  if (!RESTORE_ROUTES || restore || !routesKnown) return;
+  if (avRouteMap.every((input) => input === 0)) return;
+  restore = { map: [...avRouteMap], attempts: 0, running: false };
+}
+
+function restoreRoutesIfCleared(polledMap) {
+  if (!restore || restore.running) return;
+  if (polledMap.some((input) => input !== 0)) {
+    if (restore.attempts > 0) logger.info(`Routes restored: ${polledMap}`);
+    restore = null;
+    return;
+  }
+  if (restore.attempts >= RESTORE_MAX_ATTEMPTS) {
+    logger.error(`Routes still cleared after ${restore.attempts} attempts to re-apply them`);
+    restore = null;
+    return;
+  }
+
+  const pending = restore;
+  pending.attempts++;
+  pending.running = true;
+  logger.warn(
+    `Crestron came back with every route cleared; re-applying ${pending.map} (attempt ${pending.attempts})`,
+  );
+  (async () => {
+    for (let index = 0; index < 8; index++) {
+      if (pending.map[index] !== 0) await setRoute(pending.map[index], 101 + index);
+    }
+  })()
+    .catch((err) => logger.error(err, "Re-applying routes failed"))
+    .finally(() => {
+      pending.running = false;
+    });
 }
 
 // Every output must carry audio and video from the same input. If a poll
